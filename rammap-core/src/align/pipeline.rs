@@ -2787,15 +2787,28 @@ pub fn align_and_format_pair(
     ctx: &mut AlignmentContext,
     map_ctx: &mut MapContext,
     junc_db: Option<&JunctionDb>,
+    jump_db: Option<&JumpDb>,
     out: &OutputConfig,
 ) -> (String, AlignmentStats) {
+    // Jump splice extension per single segment, as minimap2 does inside mm_map_frag_core when n_segs==1
+    // (weak pairing / independent segments / unpaired names), before pairing.
+    let apply_jump = |pq: &mut ProcessedQuery, qseq: &[u8]| {
+        if let Some(jdb) = jump_db {
+            if opt.flags.contains(AlignFlags::SPLICE) {
+                for r in pq.results.iter_mut() {
+                    crate::align::jump::jump_split(mi, opt, out, qseq.len(), qseq, r, jdb);
+                }
+            }
+        }
+    };
     // Group consecutive reads by base name (qname).
     // If names differ, each read is an independent n_seg=1 fragment.
     if !qname_same(read1.qname, read2.qname) {
         let s1 = ReadInfo { n_seg: 1, seg_idx: 0, ..*read1 };
         let s2 = ReadInfo { n_seg: 1, seg_idx: 0, ..*read2 };
-        let pq1 = process_query(opt, mi, s1.qname, s1.qseq, ctx, map_ctx, junc_db, out);
-        let pq2 = process_query(opt, mi, s2.qname, s2.qseq, ctx, map_ctx, junc_db, out);
+        let mut pq1 = process_query(opt, mi, s1.qname, s1.qseq, ctx, map_ctx, junc_db, out);
+        let mut pq2 = process_query(opt, mi, s2.qname, s2.qseq, ctx, map_ctx, junc_db, out);
+        apply_jump(&mut pq1, s1.qseq); apply_jump(&mut pq2, s2.qseq);
         let mut buf = String::new();
         format_output(&mut buf, opt, mi, &s1, &pq1, out, None);
         format_output(&mut buf, opt, mi, &s2, &pq2, out, None);
@@ -2833,8 +2846,9 @@ pub fn align_and_format_pair(
     let (mut pq1, mut pq2, frag_gap, multi_stats) = if is_independ {
         // Fully independent mapping: each segment treated as a standalone single-end read.
         // No joint chaining, no pair rescoring — each read keeps its own rep_len and hash seed.
-        let pq1 = process_query(opt, mi, qname1, &qseq1_work, ctx, map_ctx, junc_db, out);
-        let pq2 = process_query(opt, mi, qname2, &qseq2_work, ctx, map_ctx, junc_db, out);
+        let mut pq1 = process_query(opt, mi, qname1, &qseq1_work, ctx, map_ctx, junc_db, out);
+        let mut pq2 = process_query(opt, mi, qname2, &qseq2_work, ctx, map_ctx, junc_db, out);
+        apply_jump(&mut pq1, &qseq1_work); apply_jump(&mut pq2, &qseq2_work);
         (pq1, pq2, opt.chaining.max_gap_ref, AlignmentStats::default())
     } else if is_weak {
         // Weak pairing: map each read independently
@@ -2842,7 +2856,8 @@ pub fn align_and_format_pair(
         // (via compute_read_hash), which propagates to chain hashes and pair tiebreaking.
         // Use qname1 for both to match.
         let mut pq1 = process_query(opt, mi, qname1, &qseq1_work, ctx, map_ctx, junc_db, out);
-        let pq2 = process_query(opt, mi, qname1, &qseq2_work, ctx, map_ctx, junc_db, out);
+        let mut pq2 = process_query(opt, mi, qname1, &qseq2_work, ctx, map_ctx, junc_db, out);
+        apply_jump(&mut pq1, &qseq1_work); apply_jump(&mut pq2, &qseq2_work);
         // Quirk: the mapping wrapper processes segments sequentially. rep_len is overwritten
         // each time, so after it returns, rep_len = seg1's (R2's) rep_len. The caller then
         // copies this value to ALL segments. MAPQ is already computed with per-read rep_len,

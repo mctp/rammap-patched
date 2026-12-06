@@ -542,7 +542,7 @@ impl Aligner {
     /// If a jump-splice database is loaded ([`Aligner::load_jump_bed`]) and `AlignFlags::SPLICE` is set,
     /// results pass through [`crate::align::jump::jump_split`] before conversion to [`Mapping`].
     ///
-    /// Single-end only; ignored by [`Aligner::map_pair_with`].
+    /// [`Aligner::map_pair_with`] applies the same extension to each mate before pairing.
     pub fn map_seq_with(&self, name: &str, seq: &[u8], opts: MapOpts) -> MapResult {
         let mut ctx = AlignmentContext::new();
         let mut map_ctx = MapContext::new();
@@ -574,7 +574,7 @@ impl Aligner {
         let read2 = ReadInfo { qname: name, qseq: seq2, qual: None, comment: None, n_seg: 2, seg_idx: 1 };
         let (output, _stats) = pipeline::align_and_format_pair(
             &self.options, &self.index, &read1, &read2,
-            &mut ctx, &mut map_ctx, self.junc_db.as_ref(), &out,
+            &mut ctx, &mut map_ctx, self.junc_db.as_ref(), self.jump_db.as_ref(), &out,
         );
         parse_paf_to_map_result(&output, &self.index)
     }
@@ -1644,6 +1644,46 @@ mod tests {
         // With the annotation the intron snaps exactly to the annotated donor;
         // without it, the second exon remains unaligned.
         assert_eq!(intron_donor_offset(&c1), Some(intron_start),
+            "annotated splice should sit at the junction (cigar {c1})");
+    }
+
+    // Paired-end splice:sr (weak pairing): the jump extension must run on each mate before
+    // pairing, as minimap2 does in mm_map_frag_core. Without it, a mate ending in a short
+    // annotated exon stays soft-clipped (e.g. 147M3S instead of 147M15182N3M).
+    #[test]
+    fn test_jump_db_recovers_clipped_short_exon_paired() {
+        let mut st = 0xC0FFEE_u64;
+        let exon1 = gen_dna(&mut st, 100);
+        let intron = gen_dna(&mut st, 500);
+        let exon2 = gen_dna(&mut st, 10);
+        let downstream = gen_dna(&mut st, 400);
+        let reference: Vec<u8> = exon1.iter().chain(&intron).chain(&exon2).chain(&downstream).copied().collect();
+        let read1: Vec<u8> = exon1.iter().chain(&exon2).copied().collect();
+        // Mate 2: reverse complement of a downstream stretch (FR orientation).
+        let read2: Vec<u8> = downstream[200..300].iter().rev().map(|&b| match b {
+            b'A' => b'T', b'C' => b'G', b'G' => b'C', b'T' => b'A', x => x,
+        }).collect();
+        let intron_end = exon1.len() + intron.len();
+        let tx_end = intron_end + exon2.len();
+
+        let mut a = Aligner::from_seqs(vec![("chr1".to_string(), reference)], Preset::SpliceSr);
+        let mut path = std::env::temp_dir();
+        path.push(format!("rammap_jumpdb_pe_{}.bed", std::process::id()));
+        std::fs::write(
+            &path,
+            format!("chr1\t0\t{tx_end}\t.\t0\t+\t0\t{tx_end}\t0\t2\t{},{}\t0,{intron_end}\n", exon1.len(), exon2.len()),
+        ).expect("write test BED");
+        a.load_jump_bed(path.to_str().unwrap()).expect("load_jump_bed");
+        let _ = std::fs::remove_file(&path);
+
+        let r = a.map_pair("pair", &read1, &read2);
+        let spliced: Vec<&Mapping> = r.mappings.iter().filter(|m| m.is_spliced).collect();
+        assert_eq!(spliced.len(), 1, "mate 1 should be spliced across the annotated junction: {:?}",
+            r.mappings.iter().map(|m| m.cigar.clone()).collect::<Vec<_>>());
+        let m1 = spliced[0];
+        let c1 = m1.cigar.clone().expect("cigar present");
+        assert_eq!((m1.query_start, m1.query_end), (0, read1.len()), "mate 1 should be fully aligned (cigar {c1})");
+        assert_eq!(intron_donor_offset(&c1), Some(exon1.len() as i32),
             "annotated splice should sit at the junction (cigar {c1})");
     }
 

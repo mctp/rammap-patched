@@ -1288,7 +1288,7 @@ fn align_fragment(
         Some((qname2, qseq2, qual2, comment2)) => {
             let r1 = ReadInfo { n_seg: 2, ..r1 };
             let r2 = ReadInfo { qname: qname2, qseq: qseq2, qual: qual2.as_deref(), comment: comment2.as_deref(), n_seg: 2, seg_idx: 1 };
-            rammap::align::pipeline::align_and_format_pair(opt, mi, &r1, &r2, ctx, map_ctx, junc_db, out_cfg)
+            rammap::align::pipeline::align_and_format_pair(opt, mi, &r1, &r2, ctx, map_ctx, junc_db, jump_db, out_cfg)
         }
         None => rammap::align::pipeline::align_and_format_query(opt, mi, &r1, ctx, map_ctx, junc_db, jump_db, out_cfg),
     }
