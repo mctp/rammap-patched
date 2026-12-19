@@ -2098,7 +2098,9 @@ pub fn refilter_merged_results(
     ProcessedQuery { results, mapqs, sam_pri, parent_indices, rep_len, stats }
 }
 
-pub fn align_and_format_query(
+/// Align one read: `process_query`, then the jump splice extension. The typed half of
+/// `align_and_format_query`.
+pub fn align_query(
     opt: &MapOptions,
     mi: &Index,
     read: &ReadInfo,
@@ -2107,7 +2109,7 @@ pub fn align_and_format_query(
     junc_db: Option<&JunctionDb>,
     jump_db: Option<&JumpDb>,
     out: &OutputConfig,
-) -> (String, AlignmentStats) {
+) -> ProcessedQuery {
     let qname = read.qname;
     let qseq = read.qseq;
     let mut pq = process_query(opt, mi, qname, qseq, ctx, map_ctx, junc_db, out);
@@ -2123,6 +2125,20 @@ pub fn align_and_format_query(
         }
     }
 
+    pq
+}
+
+pub fn align_and_format_query(
+    opt: &MapOptions,
+    mi: &Index,
+    read: &ReadInfo,
+    ctx: &mut AlignmentContext,
+    map_ctx: &mut MapContext,
+    junc_db: Option<&JunctionDb>,
+    jump_db: Option<&JumpDb>,
+    out: &OutputConfig,
+) -> (String, AlignmentStats) {
+    let pq = align_query(opt, mi, read, ctx, map_ctx, junc_db, jump_db, out);
     let mut output_buffer = String::new();
     format_output(&mut output_buffer, opt, mi, read, &pq, out, None);
     (output_buffer, pq.stats)
@@ -2776,9 +2792,16 @@ pub fn format_output(
     }
 }
 
-/// Align and format a paired-end read pair (weak pairing path).
-/// Pre-flips read2 per pe_ori, maps each independently, optionally runs pair assignment,
-/// post-flips results, then formats PE SAM output for both reads.
+/// The typed results of a read pair, before formatting.
+pub struct PairAlignment {
+    pub pq1: ProcessedQuery,
+    pub pq2: ProcessedQuery,
+    /// false: the read names differ and the two reads were aligned as independent single-end reads.
+    pub paired: bool,
+    pub stats: AlignmentStats,
+}
+
+/// Align and format a paired-end read pair: `align_pair`, then `format_pair`.
 pub fn align_and_format_pair(
     opt: &MapOptions,
     mi: &Index,
@@ -2790,6 +2813,55 @@ pub fn align_and_format_pair(
     jump_db: Option<&JumpDb>,
     out: &OutputConfig,
 ) -> (String, AlignmentStats) {
+    let pa = align_pair(opt, mi, read1, read2, ctx, map_ctx, junc_db, jump_db, out);
+    let mut buf = String::new();
+    format_pair(&mut buf, opt, mi, read1, read2, &pa, out);
+    (buf, pa.stats)
+}
+
+/// Format the SAM/PAF records of a read pair aligned by `align_pair`, mate 1 first. With
+/// `pa.paired == false` the two reads are formatted as independent single-end reads.
+pub fn format_pair(
+    buf: &mut String,
+    opt: &MapOptions,
+    mi: &Index,
+    read1: &ReadInfo,
+    read2: &ReadInfo,
+    pa: &PairAlignment,
+    out: &OutputConfig,
+) {
+    if !pa.paired {
+        let s1 = ReadInfo { n_seg: 1, seg_idx: 0, ..*read1 };
+        let s2 = ReadInfo { n_seg: 1, seg_idx: 0, ..*read2 };
+        format_output(buf, opt, mi, &s1, &pa.pq1, out, None);
+        format_output(buf, opt, mi, &s2, &pa.pq2, out, None);
+        return;
+    }
+    // Build mate info from SAM primary of each segment
+    let mate1 = get_mate_info(&pa.pq1);
+    let mate2 = get_mate_info(&pa.pq2);
+
+    // Format output for both segments (using original sequences, not flipped)
+    let out_read1 = ReadInfo { n_seg: 2, seg_idx: 0, ..*read1 };
+    let out_read2 = ReadInfo { n_seg: 2, seg_idx: 1, ..*read2 };
+    format_output(buf, opt, mi, &out_read1, &pa.pq1, out, mate2.as_ref());
+    format_output(buf, opt, mi, &out_read2, &pa.pq2, out, mate1.as_ref());
+}
+
+/// Align a read pair (weak pairing path by default): pre-flips read2 per pe_ori, maps each
+/// read (or both jointly), runs pair assignment and post-flips the results. A "pair" whose read
+/// names differ is two independent single-end reads (`paired == false`).
+pub fn align_pair(
+    opt: &MapOptions,
+    mi: &Index,
+    read1: &ReadInfo,
+    read2: &ReadInfo,
+    ctx: &mut AlignmentContext,
+    map_ctx: &mut MapContext,
+    junc_db: Option<&JunctionDb>,
+    jump_db: Option<&JumpDb>,
+    out: &OutputConfig,
+) -> PairAlignment {
     // Jump splice extension per single segment, as minimap2 does inside mm_map_frag_core when n_segs==1
     // (weak pairing / independent segments / unpaired names), before pairing.
     let apply_jump = |pq: &mut ProcessedQuery, qseq: &[u8]| {
@@ -2809,22 +2881,15 @@ pub fn align_and_format_pair(
         let mut pq1 = process_query(opt, mi, s1.qname, s1.qseq, ctx, map_ctx, junc_db, out);
         let mut pq2 = process_query(opt, mi, s2.qname, s2.qseq, ctx, map_ctx, junc_db, out);
         apply_jump(&mut pq1, s1.qseq); apply_jump(&mut pq2, s2.qseq);
-        let mut buf = String::new();
-        format_output(&mut buf, opt, mi, &s1, &pq1, out, None);
-        format_output(&mut buf, opt, mi, &s2, &pq2, out, None);
-        return (buf, pq1.stats + pq2.stats);
+        let stats = pq1.stats + pq2.stats;
+        return PairAlignment { pq1, pq2, paired: false, stats };
     }
 
     let qname1 = read1.qname;
     let qseq1 = read1.qseq;
-    let qual1 = read1.qual;
-    let comment1 = read1.comment;
     let qname2 = read2.qname;
     let qseq2 = read2.qseq;
-    let qual2 = read2.qual;
-    let comment2 = read2.comment;
     let pe_ori = opt.pairing.pe_ori;
-    let mut output_buffer = String::new();
 
     // pe_ori flipping: rev-comp read2 before alignment
     // For FR (pe_ori=1): read2 (j=1) is rev-comped. pe_ori&1 = 1 for j==1.
@@ -2951,18 +3016,8 @@ pub fn align_and_format_pair(
         }
     }
 
-    // Build mate info from SAM primary of each segment
-    let mate1 = get_mate_info(&pq1);
-    let mate2 = get_mate_info(&pq2);
-
-    // Format output for both segments (using original sequences, not flipped)
-    let out_read1 = ReadInfo { qname: qname1, qseq: qseq1, qual: qual1, comment: comment1, n_seg: 2, seg_idx: 0 };
-    let out_read2 = ReadInfo { qname: qname2, qseq: qseq2, qual: qual2, comment: comment2, n_seg: 2, seg_idx: 1 };
-    format_output(&mut output_buffer, opt, mi, &out_read1, &pq1, out, mate2.as_ref());
-    format_output(&mut output_buffer, opt, mi, &out_read2, &pq2, out, mate1.as_ref());
-
     let stats = multi_stats + pq1.stats + pq2.stats;
-    (output_buffer, stats)
+    PairAlignment { pq1, pq2, paired: true, stats }
 }
 
 /// Extract mate info from the SAM primary of a processed query.
