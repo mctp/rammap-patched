@@ -16,6 +16,7 @@ use crate::align::extend::{AlignmentContext, AlignAnchorContext, align_anchors, 
 use crate::align::filter::{FilterParams, ParentState, FilterableItem, check_secondary_filter, scale_alt_score};
 use crate::align::sort::radix_sort_128x_pair;
 use crate::align::extend::{rev_comp, rev_comp_nt4, encode_nt4_rc};
+use std::borrow::Cow;
 use std::fmt::Write;
 use crate::align::stats::AlignmentStats;
 use crate::align::junc::JunctionDb;
@@ -2245,11 +2246,9 @@ fn format_unmapped_record(
 ) {
     let qname = read.qname;
     let qseq = read.qseq;
-    let qual = read.qual;
     let qlen = qseq.len();
     let n_seg = read.n_seg;
     let seg_idx = read.seg_idx;
-    let comment = read.comment;
     // Derive display names from read info (same logic as format_output)
     let out_qname: &str = if n_seg > 1 { trim_read_name_suffix(qname) } else { qname };
     let paf_qname_buf: String = if n_seg >= 2 && opt.flags.contains(AlignFlags::FRAG_MODE) {
@@ -2259,48 +2258,12 @@ fn format_unmapped_record(
     };
     let paf_qname: &str = if !paf_qname_buf.is_empty() { &paf_qname_buf } else { qname };
     if out.output_sam && !opt.flags.contains(AlignFlags::SAM_HIT_ONLY) {
-        let qual_str = if opt.flags.contains(AlignFlags::NO_QUAL) { "*" } else { qual.unwrap_or("*") };
-        // PE unmapped: set PE flags, and if mate mapped, use mate's position
-        if n_seg > 1 {
-            let mut flag: u32 = 0x5; // 0x1 (paired) | 0x4 (unmapped)
-            if seg_idx == 0 { flag |= 0x40; }
-            else if seg_idx == n_seg - 1 { flag |= 0x80; }
-            if let Some(mi_info) = mate_info {
-                if mi_info.is_reverse { flag |= 0x20; }
-                if let Some(mate_rid) = mi_info.ref_id {
-                    // Place unmapped read at mate's position
-                    let mate_tname = &mi.seqs[mate_rid].name;
-                    write!(output_buffer, "{}\t{}\t{}\t{}\t0\t*\t", out_qname, flag, mate_tname, mi_info.ref_start + 1).ok();
-                    // RNEXT/PNEXT for mate
-                    write!(output_buffer, "=\t{}\t0\t", mi_info.ref_start + 1).ok();
-                } else {
-                    flag |= 0x8; // mate unmapped
-                    write!(output_buffer, "{}\t{}\t*\t0\t0\t*\t*\t0\t0\t", out_qname, flag).ok();
-                }
-            } else {
-                flag |= 0x8;
-                write!(output_buffer, "{}\t{}\t*\t0\t0\t*\t*\t0\t0\t", out_qname, flag).ok();
-            }
-            let seq_str = String::from_utf8_lossy(qseq);
-            write!(output_buffer, "{}\t{}\trl:i:{}", seq_str, qual_str, rep_len).ok();
-            if let Some(c) = comment { write!(output_buffer, "\t{}", c).ok(); }
-            writeln!(output_buffer).ok();
-        } else {
-            write!(output_buffer, "{}\t4\t*\t0\t0\t*\t*\t0\t0\t{}\t{}\trl:i:{}", out_qname, String::from_utf8_lossy(qseq), qual_str, rep_len).ok();
-            if let Some(c) = comment { write!(output_buffer, "\t{}", c).ok(); }
-            writeln!(output_buffer).ok();
-        }
+        let mut rec = [unmapped_sam_record(opt, read, out_qname, rep_len)];
+        if n_seg > 1 { set_mate_fields(&mut rec, mate_info); }
+        write_sam_record(output_buffer, &rec[0], mi, opt);
     } else if !out.output_sam && opt.flags.contains(AlignFlags::PAF_NO_HIT) {
         writeln!(output_buffer, "{}\t{}\t0\t0\t*\t*\t0\t0\t0\t0\t0\t0", paf_qname, qlen).ok();
     }
-}
-
-/// Format a single mapped SAM record.
-/// `idx` is the index of this result in the results array (needed for SA tag).
-/// Count CIGAR operations in a run-length-encoded CIGAR string like "10M2I5D".
-/// Counts one op per run (each `<digits><letter>` chunk).
-fn count_cigar_ops(cigar: &str) -> usize {
-    cigar.bytes().filter(|&b| !b.is_ascii_digit()).count()
 }
 
 /// Map a CIGAR op letter to its BAM op code.
@@ -2310,25 +2273,6 @@ fn bam_op_code(op: u8) -> u32 {
         b'M' => 0, b'I' => 1, b'D' => 2, b'N' => 3,
         b'S' => 4, b'H' => 5, b'P' => 6, b'=' => 7, b'X' => 8,
         _ => 0,
-    }
-}
-
-/// Encode a run-length CIGAR string as comma-separated BAM uint32 values
-/// (`,<len<<4 | op>,...`) appended to `out`. Does NOT emit soft/hard clip ops —
-/// the caller adds those.
-fn write_cigar_as_bam_uints(out: &mut String, cigar: &str) {
-    let bytes = cigar.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let mut len: u32 = 0;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            len = len * 10 + (bytes[i] - b'0') as u32;
-            i += 1;
-        }
-        if i >= bytes.len() { break; }
-        let op = bytes[i];
-        i += 1;
-        write!(out, ",{}", (len << 4) | bam_op_code(op)).ok();
     }
 }
 
@@ -2403,241 +2347,432 @@ pub(crate) fn build_sa_tag(idx: usize, results: &[AlnResult], mapqs: &[i32], mi:
     let mut sa = String::new();
     for (j, rj) in results.iter().enumerate() {
         if j == idx || rj.is_secondary || rj.cigar_str.is_empty() { continue; }
-        let l_m;
-        let mut l_i = 0usize;
-        let mut l_d = 0usize;
         let qspan = rj.query_end - rj.query_start;
         let rspan = rj.ref_end - rj.ref_start;
-        if qspan < rspan {
-            l_m = qspan;
-            l_d = rspan - l_m;
-        } else {
-            l_m = rspan;
-            l_i = qspan - l_m;
-        }
         let clip5 = if rj.is_reverse { qlen - rj.query_end } else { rj.query_start };
         let clip3 = if rj.is_reverse { rj.query_start } else { qlen - rj.query_end };
-        let strand = if rj.is_reverse { '-' } else { '+' };
-
-        write!(sa, "{},{},{},", mi.seqs[rj.ref_id].name, rj.ref_start + 1, strand).ok();
-        if clip5 > 0 { write!(sa, "{}S", clip5).ok(); }
-        if l_m > 0 { write!(sa, "{}M", l_m).ok(); }
-        if l_i > 0 { write!(sa, "{}I", l_i).ok(); }
-        if l_d > 0 { write!(sa, "{}D", l_d).ok(); }
-        if clip3 > 0 { write!(sa, "{}S", clip3).ok(); }
-        write!(sa, ",{},{};", mapqs[j], rj.edit_distance).ok();
+        write_sa_entry(&mut sa, &mi.seqs[rj.ref_id].name, rj.ref_start, rj.is_reverse, clip5, qspan, rspan, clip3, mapqs[j], rj.edit_distance);
     }
     if sa.is_empty() { None } else { Some(sa) }
 }
 
-fn format_sam_record(
-    output_buffer: &mut String,
-    r: &AlnResult,
-    idx: usize,
-    results: &[AlnResult],
-    mapqs: &[i32],
-    sam_pri_i: bool,
-    tp_tag: char,
-    s1_val: i32,
-    cm_val: usize,
-    opt: &MapOptions,
-    mi: &Index,
-    out: &OutputConfig,
-    out_qname: &str,
-    qseq: &[u8],
-    qual: Option<&str>,
-    qlen: usize,
-    rep_len: i32,
-    n_seg: usize,
-    seg_idx: usize,
-    mate_info: Option<&MateInfo>,
-    rg_id: Option<&str>,
-    comment: Option<&str>,
-) {
-    let tname = &mi.seqs[r.ref_id].name;
+/// One SAM record as typed values: everything `write_sam_record` prints on one line.
+///
+/// `sam_records` and `pair_sam_records` build the records of a read or a read pair in the order
+/// rammap prints them; a record can be changed before it is printed. Text fields borrow from the
+/// read and the alignment results where they can (`'a`).
+#[derive(Debug, Clone)]
+pub struct SamRecord<'a> {
+    pub qname: &'a str,
+    pub flag: u16,
+    /// RNAME as an index into the reference sequences; `None` prints `*` (an unplaced record).
+    pub ref_id: Option<usize>,
+    /// 0-based leftmost reference position. POS prints `pos + 1`, or 0 when `ref_id` is `None`.
+    pub pos: usize,
+    pub mapq: i32,
+    /// CIGAR operations, clips included. Empty prints `*` on an unmapped record (flag 0x4).
+    pub cigar: Vec<CigarOp>,
+    /// RNEXT: `None` prints `*`, the record's own `ref_id` prints `=`.
+    pub next_ref_id: Option<usize>,
+    /// 0-based mate position. PNEXT prints `next_pos + 1`, or 0 when `next_ref_id` is `None`.
+    pub next_pos: usize,
+    pub tlen: i64,
+    /// SEQ, in the record's orientation; `None` prints `*`.
+    pub seq: Option<Cow<'a, [u8]>>,
+    /// QUAL, in the record's orientation; `None` prints `*`.
+    pub qual: Option<Cow<'a, str>>,
+    pub tags: SamTags<'a>,
+    /// Further complete optional fields (such as `XX:i:1`), printed in order after `tags`.
+    pub extra_tags: Vec<String>,
+    /// Printed verbatim after the tags: the read's FASTQ comment (`-y`).
+    pub comment: Option<&'a str>,
+}
 
-    // Flag assignment
-    let mut flag: u32 = if r.is_reverse { 16 } else { 0 };
+/// The optional fields of a `SamRecord`, in the order they are printed. `None` is not printed.
+/// An unmapped record carries only `rl`.
+#[derive(Debug, Clone, Default)]
+pub struct SamTags<'a> {
+    /// `NM:i`, edit distance.
+    pub nm: Option<u32>,
+    /// `ms:i`, DP score of the max-scoring segment.
+    pub ms: Option<i32>,
+    /// `AS:i`, alignment score.
+    pub score: Option<i32>,
+    /// `nn:i`, ambiguous bases in the alignment.
+    pub nn: Option<usize>,
+    /// `ts:A`, transcript strand (`+` or `-`).
+    pub ts: Option<char>,
+    /// `tp:A`, type: `P` primary, `S` secondary, `I`/`i` inversion.
+    pub tp: Option<char>,
+    /// `cm:i`, minimizers on the chain.
+    pub cm: Option<usize>,
+    /// `s1:i`, chaining score.
+    pub s1: Option<i32>,
+    /// `s2:i`, best secondary chaining score (not on secondary records).
+    pub s2: Option<i32>,
+    /// `de:f`, gap-compressed divergence; printed `0` or with four decimals.
+    pub de: Option<f64>,
+    /// `zd:i`, z-drop split part.
+    pub zd: Option<u8>,
+    /// `SA:Z`, the read's other non-secondary records (`sa_tag`).
+    pub sa: Option<String>,
+    /// `RG:Z`, read group.
+    pub rg: Option<&'a str>,
+    /// At most one of `MD:Z`, `ds:Z`, `cs:Z`: (tag name, value).
+    pub diff: Option<(&'static str, Cow<'a, str>)>,
+    /// `rl:i`, length of repetitive seeds in the read.
+    pub rl: Option<i32>,
+}
+
+/// Append the CIGAR string `s` (as in `AlnResult::cigar_str`) to `out` as operations.
+fn push_cigar_ops(out: &mut Vec<CigarOp>, s: &str) {
+    let mut len = 0u32;
+    for b in s.bytes() {
+        if b.is_ascii_digit() {
+            len = len * 10 + (b - b'0') as u32;
+        } else {
+            out.push(CigarOp { op: b as char, len });
+            len = 0;
+        }
+    }
+}
+
+fn is_clip(op: &CigarOp) -> bool { op.op == 'S' || op.op == 'H' }
+
+/// Reference bases covered by `cigar` (M, D, N, =, X).
+pub fn cigar_ref_len(cigar: &[CigarOp]) -> usize {
+    cigar.iter().filter(|o| matches!(o.op, 'M' | 'D' | 'N' | '=' | 'X')).map(|o| o.len as usize).sum()
+}
+
+/// The unmapped record of a read without alignments, as `format_output` prints it (mate fields
+/// unset; see `set_mate_fields`).
+pub fn unmapped_sam_record<'a>(opt: &MapOptions, read: &ReadInfo<'a>, qname: &'a str, rep_len: i32) -> SamRecord<'a> {
+    let mut flag: u16 = 0x4;
+    if read.n_seg > 1 {
+        flag |= 0x1;
+        if read.seg_idx == 0 { flag |= 0x40; } else if read.seg_idx == read.n_seg - 1 { flag |= 0x80; }
+    }
+    let qual = if opt.flags.contains(AlignFlags::NO_QUAL) { None } else { read.qual.map(Cow::Borrowed) };
+    SamRecord {
+        qname, flag, ref_id: None, pos: 0, mapq: 0, cigar: Vec::new(), next_ref_id: None, next_pos: 0, tlen: 0,
+        seq: Some(Cow::Borrowed(read.qseq)), qual,
+        tags: SamTags { rl: Some(rep_len), ..SamTags::default() }, extra_tags: Vec::new(),
+        comment: read.comment,
+    }
+}
+
+/// The record of `pq.results[i]` (mate fields and `SA` unset; see `set_mate_fields`, `set_sa_tags`).
+fn mapped_sam_record<'a>(
+    opt: &MapOptions,
+    out: &'a OutputConfig,
+    read: &ReadInfo<'a>,
+    qname: &'a str,
+    pq: &'a ProcessedQuery,
+    i: usize,
+) -> SamRecord<'a> {
+    let r = &pq.results[i];
+    let sam_pri_i = pq.sam_pri[i];
+    let (n_seg, seg_idx, qseq) = (read.n_seg, read.seg_idx, read.qseq);
+    let qlen = qseq.len();
+
+    let mut flag: u16 = if r.is_reverse { 0x10 } else { 0 };
     if r.is_secondary {
         flag |= 0x100; // secondary
     } else if !sam_pri_i {
         flag |= 0x800; // supplementary
     }
-    // PE flags
     if n_seg > 1 {
         flag |= 0x1; // paired
         if r.proper_frag { flag |= 0x2; } // proper pair
         if seg_idx == 0 { flag |= 0x40; } // first in pair
         else if seg_idx == n_seg - 1 { flag |= 0x80; } // last in pair
-        if let Some(mi_info) = mate_info {
-            if mi_info.ref_id.is_none() { flag |= 0x8; } // mate unmapped
-            if mi_info.is_reverse { flag |= 0x20; } // mate reverse strand
-        } else {
-            flag |= 0x8; // no mate = mate unmapped
-        }
     }
 
-    let mapq = mapqs[idx];
-    let mut full_cigar = String::new();
-
     let (clip_head, clip_tail) = clip_lengths(r, qlen);
-
     let style = seq_style(r.is_secondary, sam_pri_i, opt);
     let clip_char = style.clip_char();
-    if clip_head > 0 { full_cigar.push_str(&format!("{}{}", clip_head, clip_char)); }
-    full_cigar.push_str(&r.cigar_str);
-    if clip_tail > 0 { full_cigar.push_str(&format!("{}{}", clip_tail, clip_char)); }
+    let mut cigar = Vec::new();
+    if clip_head > 0 { cigar.push(CigarOp { op: clip_char, len: clip_head as u32 }); }
+    push_cigar_ops(&mut cigar, &r.cigar_str);
+    if clip_tail > 0 { cigar.push(CigarOp { op: clip_char, len: clip_tail as u32 }); }
 
+    // SEQ/QUAL: the whole read, the aligned span or none, reverse-complemented on the reverse strand
+    let (seq, qual) = match style.seq_range(qlen, r.query_start, r.query_end) {
+        None => (None, None),
+        Some(range) => {
+            let s = &qseq[range.clone()];
+            let seq = if r.is_reverse { Cow::Owned(rev_comp(s)) } else { Cow::Borrowed(s) };
+            let qual = if opt.flags.contains(AlignFlags::NO_QUAL) { None } else {
+                read.qual.map(|qs| {
+                    let q = if style == SeqStyle::FullRead { qs } else { &qs[range] };
+                    if r.is_reverse { Cow::Owned(q.chars().rev().collect::<String>()) } else { Cow::Borrowed(q) }
+                })
+            };
+            (Some(seq), qual)
+        }
+    };
+
+    let tp = if r.inv {
+        if !r.is_secondary { 'I' } else { 'i' }
+    } else if !r.is_secondary { 'P' } else { 'S' };
+    // MD takes priority over CS/DS
+    let diff = if out.do_md { Some(("MD", Cow::Borrowed(r.md_str.as_str()))) }
+        else if out.do_ds { Some(("ds", Cow::Borrowed(r.ds_str.as_str()))) }
+        else if out.do_cs { Some(("cs", Cow::Borrowed(r.cs_str.as_str()))) }
+        else { None };
+    let tags = SamTags {
+        nm: Some(r.edit_distance),
+        ms: Some(r.dp_score_original),
+        score: Some(r.align_score),
+        nn: Some(r.num_ambiguous),
+        ts: match r.trans_strand { 1 => Some('+'), 2 => Some('-'), _ => None },
+        tp: Some(tp),
+        cm: Some(r.anchor_count),
+        s1: Some(r.chain_score),
+        s2: if r.is_secondary { None } else { Some(r.secondary_chain_score) },
+        de: Some(r.divergence),
+        zd: if r.split > 0 { Some(r.split) } else { None },
+        sa: None,
+        rg: out.rg_id.as_deref(),
+        diff,
+        rl: Some(pq.rep_len),
+    };
+    SamRecord {
+        qname, flag, ref_id: Some(r.ref_id), pos: r.ref_start, mapq: pq.mapqs[i], cigar,
+        next_ref_id: None, next_pos: 0, tlen: 0, seq, qual, tags, extra_tags: Vec::new(), comment: read.comment,
+    }
+}
+
+/// The SAM records of one read (one mate of a pair when `read.n_seg > 1`), in the order
+/// `format_output` prints them: one per result, secondaries omitted under `NO_PRINT_2ND`, or the
+/// unmapped record (none under `SAM_HIT_ONLY`). `SA` is set (`set_sa_tags`) and, for a mate,
+/// the mate fields from `mate`, the SAM primary of the other mate (`set_mate_fields`).
+// Out of line: run once per read; inlined into the aligner's callers they cost ~3% run time
+// (fat LTO) by changing code generation there.
+#[inline(never)]
+pub fn sam_records<'a>(
+    opt: &MapOptions,
+    mi: &Index,
+    read: &ReadInfo<'a>,
+    pq: &'a ProcessedQuery,
+    out: &'a OutputConfig,
+    mate: Option<&MateInfo>,
+) -> Vec<SamRecord<'a>> {
+    // trim /1 /2 suffix of a mate
+    let qname: &'a str = if read.n_seg > 1 { trim_read_name_suffix(read.qname) } else { read.qname };
+    let mut recs = Vec::new();
+    if pq.results.is_empty() {
+        if !opt.flags.contains(AlignFlags::SAM_HIT_ONLY) {
+            recs.push(unmapped_sam_record(opt, read, qname, pq.rep_len));
+        }
+    } else {
+        let skip_sec = opt.flags.contains(AlignFlags::NO_PRINT_2ND);
+        for (i, r) in pq.results.iter().enumerate() {
+            if skip_sec && r.is_secondary { continue; }
+            recs.push(mapped_sam_record(opt, out, read, qname, pq, i));
+        }
+        set_sa_tags(&mut recs, mi);
+    }
+    if read.n_seg > 1 { set_mate_fields(&mut recs, mate); }
+    recs
+}
+
+/// The SAM records of a read pair aligned by `align_pair`, in the order `format_pair` prints them:
+/// mate 1's, then mate 2's. Each mate's mate fields come from the other's records
+/// (`sam_mate_info`). With `pa.paired == false` the two reads are independent single-end reads.
+#[inline(never)] // as sam_records
+pub fn pair_sam_records<'a>(
+    opt: &MapOptions,
+    mi: &Index,
+    read1: &ReadInfo<'a>,
+    read2: &ReadInfo<'a>,
+    pa: &'a PairAlignment,
+    out: &'a OutputConfig,
+) -> Vec<SamRecord<'a>> {
+    let (n_seg, seg_idx2) = if pa.paired { (2, 1) } else { (1, 0) };
+    let r1 = ReadInfo { n_seg, seg_idx: 0, ..*read1 };
+    let r2 = ReadInfo { n_seg, seg_idx: seg_idx2, ..*read2 };
+    let mut recs1 = sam_records(opt, mi, &r1, &pa.pq1, out, None);
+    let mut recs2 = sam_records(opt, mi, &r2, &pa.pq2, out, None);
+    if pa.paired {
+        let (mate1, mate2) = (sam_mate_info(&recs1), sam_mate_info(&recs2));
+        set_mate_fields(&mut recs1, mate2.as_ref());
+        set_mate_fields(&mut recs2, mate1.as_ref());
+    }
+    recs1.append(&mut recs2);
+    recs1
+}
+
+/// The mate information that the records of one mate give the other: from its SAM primary record
+/// (neither unmapped, secondary nor supplementary); `None` when it has none.
+pub fn sam_mate_info(recs: &[SamRecord]) -> Option<MateInfo> {
+    recs.iter().find(|r| r.flag & 0x904 == 0).map(|r| MateInfo {
+        ref_id: r.ref_id,
+        ref_start: r.pos,
+        ref_end: r.pos + cigar_ref_len(&r.cigar),
+        is_reverse: r.flag & 0x10 != 0,
+    })
+}
+
+/// Set the mate fields of the records of one mate from `mate` (`sam_mate_info` of the other's
+/// records): RNEXT, PNEXT, TLEN and flags 0x8 and 0x20, and RNAME/POS of an unmapped record, which
+/// is placed at its mate. Flags 0x1, 0x2, 0x40 and 0x80 are left as they are.
+pub fn set_mate_fields(recs: &mut [SamRecord], mate: Option<&MateInfo>) {
+    for rec in recs {
+        rec.flag &= !0x28;
+        rec.tlen = 0;
+        if rec.flag & 0x4 != 0 {
+            // unmapped: at the mate's position when the mate is mapped
+            rec.ref_id = None;
+            rec.pos = 0;
+            rec.next_ref_id = None;
+            rec.next_pos = 0;
+            match mate {
+                Some(m) => {
+                    if m.is_reverse { rec.flag |= 0x20; }
+                    if let Some(mate_rid) = m.ref_id {
+                        rec.ref_id = Some(mate_rid);
+                        rec.pos = m.ref_start;
+                        rec.next_ref_id = Some(mate_rid);
+                        rec.next_pos = m.ref_start;
+                    } else {
+                        rec.flag |= 0x8;
+                    }
+                }
+                None => rec.flag |= 0x8,
+            }
+            continue;
+        }
+        // mapped, mate unmapped: RNEXT/PNEXT are the record's own position
+        rec.next_ref_id = rec.ref_id;
+        rec.next_pos = rec.pos;
+        match mate {
+            Some(m) => {
+                if m.ref_id.is_none() { rec.flag |= 0x8; } // mate unmapped
+                if m.is_reverse { rec.flag |= 0x20; } // mate reverse strand
+                if let Some(mate_rid) = m.ref_id {
+                    if rec.ref_id == Some(mate_rid) {
+                        // same reference: TLEN from the 5' ends
+                        let this_pos5 = if rec.flag & 0x10 != 0 { (rec.pos + cigar_ref_len(&rec.cigar)) as i64 - 1 } else { rec.pos as i64 };
+                        let next_pos5 = if m.is_reverse { m.ref_end as i64 - 1 } else { m.ref_start as i64 };
+                        let tlen = next_pos5 - this_pos5;
+                        rec.tlen = if tlen > 0 { tlen + 1 } else if tlen < 0 { tlen - 1 } else { 0 };
+                    }
+                    rec.next_ref_id = Some(mate_rid);
+                    rec.next_pos = m.ref_start;
+                }
+            }
+            None => rec.flag |= 0x8, // no mate = mate unmapped
+        }
+    }
+}
+
+/// Write one `SA:Z` entry: `rname,pos,strand,CIGAR,mapq,NM;` with minimap2's collapsed CIGAR
+/// (`clip5`S, the matched length, one `I` or `D` for the span difference, `clip3`S).
+#[allow(clippy::too_many_arguments)]
+fn write_sa_entry(sa: &mut String, rname: &str, ref_start: usize, is_reverse: bool, clip5: usize, qspan: usize, rspan: usize, clip3: usize, mapq: i32, nm: u32) {
+    let (l_m, l_i, l_d) = if qspan < rspan { (qspan, 0, rspan - qspan) } else { (rspan, qspan - rspan, 0) };
+    let strand = if is_reverse { '-' } else { '+' };
+    write!(sa, "{},{},{},", rname, ref_start + 1, strand).ok();
+    if clip5 > 0 { write!(sa, "{}S", clip5).ok(); }
+    if l_m > 0 { write!(sa, "{}M", l_m).ok(); }
+    if l_i > 0 { write!(sa, "{}I", l_i).ok(); }
+    if l_d > 0 { write!(sa, "{}D", l_d).ok(); }
+    if clip3 > 0 { write!(sa, "{}S", clip3).ok(); }
+    write!(sa, ",{},{};", mapq, nm).ok();
+}
+
+/// The `SA:Z` value of `recs[idx]`, as `build_sa_tag` computes it from the alignment results:
+/// every other mapped, non-secondary record of `recs` (the records of one read or mate) that has
+/// an aligned CIGAR. `None` for a secondary or unmapped record, or one without such siblings.
+pub fn sa_tag(recs: &[SamRecord], idx: usize, mi: &Index) -> Option<String> {
+    let r = recs.get(idx)?;
+    if r.flag & 0x104 != 0 { return None; }
+    let mut sa = String::new();
+    for (j, rj) in recs.iter().enumerate() {
+        if j == idx || rj.flag & 0x104 != 0 || rj.cigar.iter().all(is_clip) { continue; }
+        let clip5 = rj.cigar.iter().take_while(|o| is_clip(o)).map(|o| o.len as usize).sum();
+        let clip3 = rj.cigar.iter().rev().take_while(|o| is_clip(o)).map(|o| o.len as usize).sum();
+        let qspan = rj.cigar.iter().filter(|o| matches!(o.op, 'M' | 'I' | '=' | 'X')).map(|o| o.len as usize).sum();
+        let Some(rid) = rj.ref_id else { continue };
+        write_sa_entry(&mut sa, &mi.seqs[rid].name, rj.pos, rj.flag & 0x10 != 0, clip5, qspan, cigar_ref_len(&rj.cigar), clip3, rj.mapq, rj.tags.nm.unwrap_or(0));
+    }
+    if sa.is_empty() { None } else { Some(sa) }
+}
+
+/// Set `SA` of each of `recs`, the records of one read or mate, with `sa_tag`.
+pub fn set_sa_tags(recs: &mut [SamRecord], mi: &Index) {
+    for i in 0..recs.len() {
+        let sa = sa_tag(recs, i, mi);
+        recs[i].tags.sa = sa;
+    }
+}
+
+/// Print one SAM record as a line ending in '\n'. Under `-L` (`LONG_CIGAR`) a CIGAR of more than
+/// 65535 operations goes into a `CG:B:I` tag, with `<SEQ length>S<reference length>N` in its place.
+pub fn write_sam_record(output_buffer: &mut String, rec: &SamRecord, mi: &Index, opt: &MapOptions) {
+    let rname = |id: Option<usize>| id.map_or("*", |i| mi.seqs[i].name.as_str());
+    let pos1 = |id: Option<usize>, pos: usize| if id.is_some() { pos + 1 } else { 0 };
+    // Write QNAME, FLAG, RNAME, POS, MAPQ, CIGAR
+    write!(output_buffer, "{}\t{}\t{}\t{}\t{}\t", rec.qname, rec.flag, rname(rec.ref_id), pos1(rec.ref_id, rec.pos), rec.mapq).ok();
     // BAM n_cigar_op is a uint16. When -L (LONG_CIGAR) is set and the CIGAR would
     // exceed 65535 ops, move it into a CG:B:I tag and emit a placeholder <slen>S<rlen>N
     // in the CIGAR column so samtools view/convert can round-trip.
     const MAX_BAM_CIGAR_OP: usize = 65535;
-    let long_cigar_enabled = opt.flags.contains(AlignFlags::LONG_CIGAR);
-    let mid_op_count = count_cigar_ops(&r.cigar_str);
-    let total_cigar_ops = mid_op_count
-        + if clip_head > 0 { 1 } else { 0 }
-        + if clip_tail > 0 { 1 } else { 0 };
-    let cigar_in_tag = long_cigar_enabled
-        && !r.cigar_str.is_empty()
-        && total_cigar_ops > MAX_BAM_CIGAR_OP;
-
-    let placeholder_cigar = if cigar_in_tag {
-        let slen = if flag & 0x900 == 0 || opt.flags.contains(AlignFlags::SOFTCLIP) {
-            qlen
-        } else if flag & 0x100 != 0 && !opt.flags.contains(AlignFlags::SECONDARY_SEQ) {
-            0
-        } else {
-            r.query_end - r.query_start
-        };
-        let rlen = r.ref_end - r.ref_start;
-        Some(format!("{}S{}N", slen, rlen))
-    } else {
-        None
-    };
-
-    let no_qual = opt.flags.contains(AlignFlags::NO_QUAL);
-    let (out_seq, out_qual) = if style == SeqStyle::FullRead {
-        let seq = if r.is_reverse {
-            String::from_utf8(rev_comp(qseq)).unwrap_or_else(|_| "INVALID_UTF8".to_string())
-        } else {
-            String::from_utf8_lossy(qseq).to_string()
-        };
-        let q = if no_qual {
-            "*".to_string()
-        } else if let Some(qs) = qual {
-            if r.is_reverse { qs.chars().rev().collect::<String>() } else { qs.to_string() }
-        } else {
-            "*".to_string()
-        };
-        (seq, q)
-    } else if style == SeqStyle::NoSeq {
-        ("*".to_string(), "*".to_string())
-    } else {
-        let partial_seq = &qseq[r.query_start..r.query_end];
-        let seq = if r.is_reverse {
-            String::from_utf8(rev_comp(partial_seq)).unwrap_or_else(|_| "INVALID_UTF8".to_string())
-        } else {
-            String::from_utf8_lossy(partial_seq).to_string()
-        };
-        let q = if no_qual {
-            "*".to_string()
-        } else if let Some(qs) = qual {
-            let partial_qual = &qs[r.query_start..r.query_end];
-            if r.is_reverse { partial_qual.chars().rev().collect::<String>() } else { partial_qual.to_string() }
-        } else {
-            "*".to_string()
-        };
-        (seq, q)
-    };
-
-    // Write QNAME, FLAG, RNAME, POS, MAPQ, CIGAR
-    let cigar_col: &str = placeholder_cigar.as_deref().unwrap_or(&full_cigar);
-    write!(output_buffer, "{}\t{}\t{}\t{}\t{}\t{}\t",
-        out_qname, flag, tname, r.ref_start + 1, mapq, cigar_col).ok();
-
-    // Write RNEXT/PNEXT/TLEN
-    if n_seg > 1 {
-        let this_rid = r.ref_id as i64;
-        let this_pos = r.ref_start;
-        let mut tlen: i64 = 0;
-        if let Some(mi_info) = mate_info {
-            if let Some(mate_rid) = mi_info.ref_id {
-                if this_rid == mate_rid as i64 {
-                    // Same chromosome
-                    let this_pos5 = if r.is_reverse { r.ref_end as i64 - 1 } else { this_pos as i64 };
-                    let next_pos5 = if mi_info.is_reverse { mi_info.ref_end as i64 - 1 } else { mi_info.ref_start as i64 };
-                    tlen = next_pos5 - this_pos5;
-                    write!(output_buffer, "=\t").ok();
-                } else {
-                    write!(output_buffer, "{}\t", mi.seqs[mate_rid].name).ok();
-                }
-                write!(output_buffer, "{}\t", mi_info.ref_start + 1).ok();
-            } else {
-                // Mate unmapped but this is mapped: use own position
-                write!(output_buffer, "=\t{}\t", this_pos + 1).ok();
-            }
-        } else {
-            // Mate unmapped, this mapped: use own position
-            write!(output_buffer, "=\t{}\t", this_pos + 1).ok();
-        }
-        if tlen > 0 { tlen += 1; } else if tlen < 0 { tlen -= 1; }
-        write!(output_buffer, "{}\t", tlen).ok();
-    } else {
-        write!(output_buffer, "*\t0\t0\t").ok();
-    }
-
-    // Write SEQ/QUAL
-    write!(output_buffer, "{}\t{}", out_seq, out_qual).ok();
-
-    write!(output_buffer, "\tNM:i:{}", r.edit_distance).ok();
-    write!(output_buffer, "\tms:i:{}", r.dp_score_original).ok();
-    write!(output_buffer, "\tAS:i:{}", r.align_score).ok();
-    write!(output_buffer, "\tnn:i:{}", r.num_ambiguous).ok();
-    if r.trans_strand == 1 {
-        write!(output_buffer, "\tts:A:+").ok();
-    } else if r.trans_strand == 2 {
-        write!(output_buffer, "\tts:A:-").ok();
-    }
-    write!(output_buffer, "\ttp:A:{}", tp_tag).ok();
-    write!(output_buffer, "\tcm:i:{}", cm_val).ok();
-    write!(output_buffer, "\ts1:i:{}", s1_val).ok();
-    if !r.is_secondary {
-        write!(output_buffer, "\ts2:i:{}", r.secondary_chain_score).ok();
-    }
-    if r.divergence == 0.0 {
-        write!(output_buffer, "\tde:f:0").ok();
-    } else {
-        write!(output_buffer, "\tde:f:{:.4}", r.divergence).ok();
-    }
-    if r.split > 0 {
-        write!(output_buffer, "\tzd:i:{}", r.split).ok();
-    }
-    // SA tag
-    if let Some(sa) = build_sa_tag(idx, results, mapqs, mi, qlen) {
-        write!(output_buffer, "\tSA:Z:{}", sa).ok();
-    }
-
-    if let Some(id) = rg_id {
-        write!(output_buffer, "\tRG:Z:{}", id).ok();
-    }
-    // MD takes priority over CS/DS
-    if out.do_md { write!(output_buffer, "\tMD:Z:{}", r.md_str).ok(); }
-    else if out.do_ds { write!(output_buffer, "\tds:Z:{}", r.ds_str).ok(); }
-    else if out.do_cs { write!(output_buffer, "\tcs:Z:{}", r.cs_str).ok(); }
+    let cigar_in_tag = opt.flags.contains(AlignFlags::LONG_CIGAR) && rec.cigar.len() > MAX_BAM_CIGAR_OP;
     if cigar_in_tag {
-        let clip_op_code: u32 = if clip_char == 'H' { 5 } else { 4 };
-        write!(output_buffer, "\tCG:B:I").ok();
-        if clip_head > 0 {
-            write!(output_buffer, ",{}", ((clip_head as u32) << 4) | clip_op_code).ok();
-        }
-        write_cigar_as_bam_uints(output_buffer, &r.cigar_str);
-        if clip_tail > 0 {
-            write!(output_buffer, ",{}", ((clip_tail as u32) << 4) | clip_op_code).ok();
+        let slen = rec.seq.as_ref().map_or(0, |s| s.len());
+        write!(output_buffer, "{}S{}N", slen, cigar_ref_len(&rec.cigar)).ok();
+    } else if rec.cigar.is_empty() && rec.flag & 0x4 != 0 {
+        output_buffer.push('*');
+    } else {
+        for op in &rec.cigar { write!(output_buffer, "{}{}", op.len, op.op).ok(); }
+    }
+    // Write RNEXT/PNEXT/TLEN
+    let rnext = match rec.next_ref_id {
+        Some(id) if rec.ref_id == Some(id) => "=",
+        id => rname(id),
+    };
+    write!(output_buffer, "\t{}\t{}\t{}\t", rnext, pos1(rec.next_ref_id, rec.next_pos), rec.tlen).ok();
+    // Write SEQ/QUAL
+    match &rec.seq {
+        Some(s) => output_buffer.push_str(&String::from_utf8_lossy(s)),
+        None => output_buffer.push('*'),
+    }
+    output_buffer.push('\t');
+    output_buffer.push_str(rec.qual.as_deref().unwrap_or("*"));
+
+    let t = &rec.tags;
+    if let Some(v) = t.nm { write!(output_buffer, "\tNM:i:{}", v).ok(); }
+    if let Some(v) = t.ms { write!(output_buffer, "\tms:i:{}", v).ok(); }
+    if let Some(v) = t.score { write!(output_buffer, "\tAS:i:{}", v).ok(); }
+    if let Some(v) = t.nn { write!(output_buffer, "\tnn:i:{}", v).ok(); }
+    if let Some(v) = t.ts { write!(output_buffer, "\tts:A:{}", v).ok(); }
+    if let Some(v) = t.tp { write!(output_buffer, "\ttp:A:{}", v).ok(); }
+    if let Some(v) = t.cm { write!(output_buffer, "\tcm:i:{}", v).ok(); }
+    if let Some(v) = t.s1 { write!(output_buffer, "\ts1:i:{}", v).ok(); }
+    if let Some(v) = t.s2 { write!(output_buffer, "\ts2:i:{}", v).ok(); }
+    if let Some(v) = t.de {
+        if v == 0.0 {
+            write!(output_buffer, "\tde:f:0").ok();
+        } else {
+            write!(output_buffer, "\tde:f:{:.4}", v).ok();
         }
     }
-    write!(output_buffer, "\trl:i:{}", rep_len).ok();
-    if let Some(c) = comment { write!(output_buffer, "\t{}", c).ok(); }
-    writeln!(output_buffer).ok();
+    if let Some(v) = t.zd { write!(output_buffer, "\tzd:i:{}", v).ok(); }
+    if let Some(v) = &t.sa { write!(output_buffer, "\tSA:Z:{}", v).ok(); }
+    if let Some(v) = t.rg { write!(output_buffer, "\tRG:Z:{}", v).ok(); }
+    if let Some((tag, v)) = &t.diff { write!(output_buffer, "\t{}:Z:{}", tag, v).ok(); }
+    if cigar_in_tag {
+        write!(output_buffer, "\tCG:B:I").ok();
+        for op in &rec.cigar {
+            write!(output_buffer, ",{}", (op.len << 4) | bam_op_code(op.op as u8)).ok();
+        }
+    }
+    if let Some(v) = t.rl { write!(output_buffer, "\trl:i:{}", v).ok(); }
+    for v in &rec.extra_tags { output_buffer.push('\t'); output_buffer.push_str(v); }
+    if let Some(c) = rec.comment { write!(output_buffer, "\t{}", c).ok(); }
+    output_buffer.push('\n');
 }
 
 /// Format a single mapped PAF record.
@@ -2728,27 +2863,28 @@ pub fn format_output(
     out: &OutputConfig,
     mate_info: Option<&MateInfo>,
 ) {
+    if out.output_sam && !opt.flags.contains(AlignFlags::OUT_JUNC) {
+        for rec in &sam_records(opt, mi, read, pq, out, mate_info) {
+            write_sam_record(output_buffer, rec, mi, opt);
+        }
+        return;
+    }
     let qname = read.qname;
     let qseq = read.qseq;
-    let qual = read.qual;
     let comment = read.comment;
     let n_seg = read.n_seg;
     let seg_idx = read.seg_idx;
-    let rg_id = out.rg_id.as_deref();
     let results = &pq.results;
     let mapqs = &pq.mapqs;
-    let sam_pri = &pq.sam_pri;
     let rep_len = pq.rep_len;
     let qlen = qseq.len();
-    // SAM: trim /1 /2 suffix. PAF: keep original name + append /{seg_idx+1} for PE.
-    let sam_qname: &str = if n_seg > 1 { trim_read_name_suffix(qname) } else { qname };
+    // PAF: keep original name + append /{seg_idx+1} for PE.
     let paf_qname_buf: String = if n_seg >= 2 && opt.flags.contains(AlignFlags::FRAG_MODE) {
         format!("{}/{}", qname, seg_idx + 1)
     } else {
         String::new()
     };
     let paf_qname: &str = if !paf_qname_buf.is_empty() { &paf_qname_buf } else { qname };
-    let out_qname = sam_qname; // default for SAM paths
 
     // Output unmapped record if no results
     if results.is_empty() {
@@ -2775,20 +2911,11 @@ pub fn format_output(
         let s1_val = r.chain_score;
         let cm_val = r.anchor_count;
 
-        if out.output_sam {
-            format_sam_record(
-                output_buffer, r, i, results, mapqs, sam_pri[i],
-                tp_tag, s1_val, cm_val,
-                opt, mi, out, out_qname, qseq, qual, qlen, rep_len,
-                n_seg, seg_idx, mate_info, rg_id, comment,
-            );
-        } else {
-            format_paf_record(
-                output_buffer, r, mapqs[i],
-                tp_tag, s1_val, cm_val,
-                opt, mi, out, paf_qname, qlen, rep_len, comment,
-            );
-        }
+        format_paf_record(
+            output_buffer, r, mapqs[i],
+            tp_tag, s1_val, cm_val,
+            opt, mi, out, paf_qname, qlen, rep_len, comment,
+        );
     }
 }
 
@@ -2830,6 +2957,12 @@ pub fn format_pair(
     pa: &PairAlignment,
     out: &OutputConfig,
 ) {
+    if out.output_sam && !opt.flags.contains(AlignFlags::OUT_JUNC) {
+        for rec in &pair_sam_records(opt, mi, read1, read2, pa, out) {
+            write_sam_record(buf, rec, mi, opt);
+        }
+        return;
+    }
     if !pa.paired {
         let s1 = ReadInfo { n_seg: 1, seg_idx: 0, ..*read1 };
         let s2 = ReadInfo { n_seg: 1, seg_idx: 0, ..*read2 };
@@ -3060,24 +3193,6 @@ mod tests {
     }
 
     #[test]
-    fn test_count_cigar_ops() {
-        assert_eq!(count_cigar_ops(""), 0);
-        assert_eq!(count_cigar_ops("10M"), 1);
-        assert_eq!(count_cigar_ops("10M2I5D"), 3);
-        assert_eq!(count_cigar_ops("3=1X2=1I4="), 5);
-        assert_eq!(count_cigar_ops("100M"), 1);
-    }
-
-    #[test]
-    fn test_write_cigar_as_bam_uints() {
-        let mut s = String::new();
-        write_cigar_as_bam_uints(&mut s, "10M2I5D3N1S7=2X");
-        // op codes: M=0, I=1, D=2, N=3, S=4, ==7, X=8
-        // 10<<4|0=160, 2<<4|1=33, 5<<4|2=82, 3<<4|3=51, 1<<4|4=20, 7<<4|7=119, 2<<4|8=40
-        assert_eq!(s, ",160,33,82,51,20,119,40");
-    }
-
-    #[test]
     fn test_align_and_format_simple() {
         let seq = "ACGTACGT";
         let idx = Index::build(vec![("ref1".to_string(), seq.as_bytes().to_vec())], 4, 3, false, 50000);
@@ -3125,5 +3240,197 @@ mod tests {
         }
         assert!(output.contains("read1"), "Output should contain qname: {}", output);
         assert!(output.contains("ref1"), "Output should contain rname: {}", output);
+    }
+
+    fn sam_test_index() -> Index {
+        let seq = |n: usize| (0..n).map(|i| b"ACGT"[(i * 7 + i / 3) % 4]).collect::<Vec<u8>>();
+        Index::build(vec![("chr1".to_string(), seq(1000)), ("chr2".to_string(), seq(1000))], 4, 3, false, 50000)
+    }
+
+    fn sam_test_out() -> OutputConfig {
+        OutputConfig { do_cigar: true, do_cs: false, cs_long: false, do_md: false, do_ds: false, eqx: false, output_sam: true, rg_id: None, split_mode: false }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sam_test_aln(ref_id: usize, is_reverse: bool, qs: usize, qe: usize, rs: usize, re: usize, cigar: &str, is_secondary: bool) -> AlnResult {
+        AlnResult {
+            ref_id, is_reverse, chain_score: 40, initial_chain_score: 40, anchor_count: 5, s2_score: None, hash: 0,
+            align_score: 12, matches: qe - qs, block_len: qe - qs, cigar_str: cigar.to_string(), cs_str: String::new(), ds_str: String::new(),
+            md_str: String::new(), query_start: qs, query_end: qe, ref_start: rs, ref_end: re, edit_distance: 1, num_ambiguous: 0, divergence: 0.0125,
+            is_secondary, split: 0, split_depth: 0, dp_score: 12, dp_score_original: 14, effective_cnt: 0, pre_num_suboptimal: 0,
+            is_spliced: false, trans_strand: 0, dp_score_secondary: 0, secondary_chain_score: 7, num_suboptimal: 0, split_inv: false,
+            inv: false, proper_frag: false, seg_split: false, div: 0.0, is_alt: false, is_root_chain: false,
+        }
+    }
+
+    fn sam_test_pq(results: Vec<AlnResult>, mapqs: Vec<i32>) -> ProcessedQuery {
+        let mut seen = false;
+        let sam_pri = results.iter().map(|r| { let p = !r.is_secondary && !seen; seen |= p; p }).collect();
+        let parent_indices = (0..results.len()).collect();
+        ProcessedQuery { results, mapqs, sam_pri, parent_indices, rep_len: 3, stats: AlignmentStats::default() }
+    }
+
+    fn print_all(recs: &[SamRecord], mi: &Index, opt: &MapOptions) -> String {
+        let mut s = String::new();
+        for r in recs { write_sam_record(&mut s, r, mi, opt); }
+        s
+    }
+
+    /// A forward primary, a reverse hard-clipped supplementary and a secondary without SEQ: the
+    /// records built from the results print as expected, and SA from the records equals SA from
+    /// the results.
+    #[test]
+    fn test_sam_records_single_end() {
+        let mi = sam_test_index();
+        let mut opt = MapOptions::default();
+        opt.flags.remove(AlignFlags::NO_PRINT_2ND);
+        let out = sam_test_out();
+        let read = ReadInfo { qname: "r1", qseq: b"AACCGGTTAC", qual: Some("ABCDEFGHIJ"), comment: None, n_seg: 1, seg_idx: 0 };
+        let mut sup = sam_test_aln(1, true, 6, 10, 200, 204, "4M", false);
+        sup.trans_strand = 2;
+        sup.split = 1;
+        let pq = sam_test_pq(vec![
+            sam_test_aln(0, false, 0, 6, 100, 106, "6M", false),
+            sup,
+            sam_test_aln(0, false, 0, 6, 500, 507, "3M1D3M", true),
+        ], vec![60, 17, 0]);
+        let recs = sam_records(&opt, &mi, &read, &pq, &out, None);
+        assert_eq!(recs.len(), 3);
+        assert_eq!(recs[1].cigar.iter().map(|o| o.to_string()).collect::<String>(), "4M6H");
+        assert_eq!(print_all(&recs, &mi, &opt), "\
+r1\t0\tchr1\t101\t60\t6M4S\t*\t0\t0\tAACCGGTTAC\tABCDEFGHIJ\tNM:i:1\tms:i:14\tAS:i:12\tnn:i:0\ttp:A:P\tcm:i:5\ts1:i:40\ts2:i:7\tde:f:0.0125\tSA:Z:chr2,201,-,4M6S,17,1;\trl:i:3
+r1\t2064\tchr2\t201\t17\t4M6H\t*\t0\t0\tGTAA\tJIHG\tNM:i:1\tms:i:14\tAS:i:12\tnn:i:0\tts:A:-\ttp:A:P\tcm:i:5\ts1:i:40\ts2:i:7\tde:f:0.0125\tzd:i:1\tSA:Z:chr1,101,+,6M4S,60,1;\trl:i:3
+r1\t256\tchr1\t501\t0\t3M1D3M4S\t*\t0\t0\t*\t*\tNM:i:1\tms:i:14\tAS:i:12\tnn:i:0\ttp:A:S\tcm:i:5\ts1:i:40\tde:f:0.0125\trl:i:3
+");
+        for i in 0..3 {
+            assert_eq!(sa_tag(&recs, i, &mi), build_sa_tag(i, &pq.results, &pq.mapqs, &mi, read.qseq.len()), "record {i}");
+        }
+        // format_output prints exactly these records
+        let mut s = String::new();
+        format_output(&mut s, &opt, &mi, &read, &pq, &out, None);
+        assert_eq!(s, print_all(&recs, &mi, &opt));
+        // secondaries are not built under NO_PRINT_2ND
+        opt.flags.insert(AlignFlags::NO_PRINT_2ND);
+        assert_eq!(sam_records(&opt, &mi, &read, &pq, &out, None).len(), 2);
+    }
+
+    /// An edited record: SA of the other records follows it after `set_sa_tags`.
+    #[test]
+    fn test_sam_records_sa_follows_edit() {
+        let mi = sam_test_index();
+        let opt = MapOptions::default();
+        let out = sam_test_out();
+        let read = ReadInfo { qname: "r1", qseq: b"AACCGGTTAC", qual: None, comment: None, n_seg: 1, seg_idx: 0 };
+        let pq = sam_test_pq(vec![
+            sam_test_aln(0, false, 0, 6, 100, 106, "6M", false),
+            sam_test_aln(1, true, 6, 10, 200, 204, "4M", false),
+        ], vec![60, 17]);
+        let mut recs = sam_records(&opt, &mi, &read, &pq, &out, None);
+        // move the supplementary one base right on chr2 and give it an intron
+        recs[1].pos = 201;
+        recs[1].cigar = vec![CigarOp { op: 'M', len: 2 }, CigarOp { op: 'N', len: 10 }, CigarOp { op: 'M', len: 2 }, CigarOp { op: 'H', len: 6 }];
+        recs[1].tags.nm = Some(0);
+        set_sa_tags(&mut recs, &mi);
+        assert_eq!(recs[0].tags.sa.as_deref(), Some("chr2,202,-,4M10D6S,17,0;"));
+        assert_eq!(recs[1].tags.sa.as_deref(), Some("chr1,101,+,6M4S,60,1;"));
+    }
+
+    /// Unmapped single-end read, with and without QUAL, and its comment.
+    #[test]
+    fn test_sam_records_unmapped() {
+        let mi = sam_test_index();
+        let mut opt = MapOptions::default();
+        let out = sam_test_out();
+        let read = ReadInfo { qname: "u", qseq: b"ACGT", qual: Some("IIII"), comment: Some("BC:Z:x"), n_seg: 1, seg_idx: 0 };
+        let pq = sam_test_pq(Vec::new(), Vec::new());
+        let recs = sam_records(&opt, &mi, &read, &pq, &out, None);
+        assert_eq!(print_all(&recs, &mi, &opt), "u\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII\trl:i:3\tBC:Z:x\n");
+        opt.flags.insert(AlignFlags::NO_QUAL);
+        let recs = sam_records(&opt, &mi, &read, &pq, &out, None);
+        assert_eq!(print_all(&recs, &mi, &opt), "u\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\t*\trl:i:3\tBC:Z:x\n");
+        // further optional fields go after rammap's own and before the comment
+        let mut recs = recs;
+        recs[0].extra_tags = vec!["XX:i:1".to_string(), "YY:Z:a b".to_string()];
+        assert_eq!(print_all(&recs, &mi, &opt), "u\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\t*\trl:i:3\tXX:i:1\tYY:Z:a b\tBC:Z:x\n");
+        opt.flags.insert(AlignFlags::SAM_HIT_ONLY);
+        assert!(sam_records(&opt, &mi, &read, &pq, &out, None).is_empty());
+    }
+
+    /// Pairs: a proper pair (TLEN, 0x2, 0x20) and a pair whose second mate is unmapped (placed at
+    /// its mate); mate fields follow an edited record after `set_mate_fields`.
+    #[test]
+    fn test_pair_sam_records() {
+        let mi = sam_test_index();
+        let opt = MapOptions::default();
+        let out = sam_test_out();
+        let r1 = ReadInfo { qname: "p/1", qseq: b"AACCGGTTAC", qual: None, comment: None, n_seg: 2, seg_idx: 0 };
+        let r2 = ReadInfo { qname: "p/2", qseq: b"GGGTTTAACC", qual: None, comment: None, n_seg: 2, seg_idx: 1 };
+        let mut a1 = sam_test_aln(0, false, 0, 10, 100, 110, "10M", false);
+        let mut a2 = sam_test_aln(0, true, 0, 10, 150, 160, "10M", false);
+        a1.proper_frag = true;
+        a2.proper_frag = true;
+        let pa = PairAlignment {
+            pq1: sam_test_pq(vec![a1.clone()], vec![60]),
+            pq2: sam_test_pq(vec![a2], vec![50]),
+            paired: true,
+            stats: AlignmentStats::default(),
+        };
+        let mut recs = pair_sam_records(&opt, &mi, &r1, &r2, &pa, &out);
+        let fields = |recs: &[SamRecord]| print_all(recs, &mi, &opt).lines()
+            .map(|l| l.split('\t').take(10).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>();
+        assert_eq!(fields(&recs), [
+            "p 99 chr1 101 60 10M = 151 60 AACCGGTTAC",
+            "p 147 chr1 151 50 10M = 101 -60 GGTTAAACCC",
+        ]);
+        let mut s = String::new();
+        format_pair(&mut s, &opt, &mi, &r1, &r2, &pa, &out);
+        assert_eq!(s, print_all(&recs, &mi, &opt));
+        // move mate 2 to chr2 and re-derive the mate fields of both mates
+        recs[1].ref_id = Some(1);
+        let (m1, m2) = (sam_mate_info(&recs[..1]), sam_mate_info(&recs[1..]));
+        set_mate_fields(&mut recs[..1], m2.as_ref());
+        set_mate_fields(&mut recs[1..], m1.as_ref());
+        assert_eq!(fields(&recs), [
+            "p 99 chr1 101 60 10M chr2 151 0 AACCGGTTAC",
+            "p 147 chr2 151 50 10M chr1 101 0 GGTTAAACCC",
+        ]);
+
+        // mate 2 unmapped: placed at mate 1, which gets 0x8
+        let pa = PairAlignment { pq1: sam_test_pq(vec![a1], vec![60]), pq2: sam_test_pq(Vec::new(), Vec::new()), paired: true, stats: AlignmentStats::default() };
+        let recs = pair_sam_records(&opt, &mi, &r1, &r2, &pa, &out);
+        assert_eq!(fields(&recs), [
+            "p 75 chr1 101 60 10M = 101 0 AACCGGTTAC",
+            "p 133 chr1 101 0 * = 101 0 GGGTTTAACC",
+        ]);
+        let mut s = String::new();
+        format_pair(&mut s, &opt, &mi, &r1, &r2, &pa, &out);
+        assert_eq!(s, print_all(&recs, &mi, &opt));
+    }
+
+    /// Under -L a CIGAR of more than 65535 operations goes into CG:B:I.
+    #[test]
+    fn test_write_sam_record_long_cigar() {
+        let mi = sam_test_index();
+        let mut opt = MapOptions::default();
+        opt.flags.insert(AlignFlags::LONG_CIGAR);
+        let mut cigar = vec![CigarOp { op: 'S', len: 2 }];
+        for _ in 0..32768 { cigar.push(CigarOp { op: 'M', len: 1 }); cigar.push(CigarOp { op: 'D', len: 1 }); }
+        let seq = vec![b'A'; 32770];
+        let rec = SamRecord {
+            qname: "q", flag: 0, ref_id: Some(0), pos: 0, mapq: 60, cigar, next_ref_id: None, next_pos: 0, tlen: 0,
+            seq: Some(Cow::Borrowed(&seq)), qual: None, tags: SamTags { rl: Some(0), ..SamTags::default() }, extra_tags: Vec::new(), comment: None,
+        };
+        let mut s = String::new();
+        write_sam_record(&mut s, &rec, &mi, &opt);
+        let f: Vec<&str> = s.trim_end().split('\t').collect();
+        assert_eq!(f[5], "32770S65536N");
+        // S=4, M=0, D=2
+        assert!(f[11].starts_with("CG:B:I,36,16,18,16,18,"), "{}", &f[11][..30]);
+        assert_eq!(f[11].matches(',').count(), 65537);
+        assert_eq!(f[12], "rl:i:0");
+        opt.flags.remove(AlignFlags::LONG_CIGAR);
+        let mut s = String::new();
+        write_sam_record(&mut s, &rec, &mi, &opt);
+        assert!(s.split('\t').nth(5).unwrap().starts_with("2S1M1D1M"));
     }
 }
