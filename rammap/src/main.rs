@@ -1477,6 +1477,7 @@ fn map_one_part(
 
                     if tx_out.send(results).is_err() { break; }
                 }
+                drop(rx); // a reader blocked in tx.send() now gets an error and stops
                 drop(tx_out);
                 writer_handle.join().expect("writer thread panicked")
             })?;
@@ -1586,6 +1587,7 @@ fn map_one_part(
 
                     if tx_out.send(results).is_err() { break; }
                 }
+                drop(rx); // a reader blocked in tx.send() now gets an error and stops
                 drop(tx_out);
                 writer_handle.join().expect("writer thread panicked")
             })?;
