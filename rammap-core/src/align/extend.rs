@@ -672,18 +672,14 @@ fn fix_cigar(cigar: &mut Vec<u32>, qseq: &[u8], tseq: &[u8], qs: i32, rs: i32) -
         *cigar = merged;
     }
 
-    // Phase 4: Remove leading I or D
-    if !cigar.is_empty() {
-        let first_op = cigar[0] & 0xf;
-        if first_op == 1 || first_op == 2 { // leading I or D
-            let l = (cigar[0] >> 4) as i32;
-            if first_op == 1 { // INS
-                qshift = l;
-            } else { // DEL
-                tshift = l;
-            }
-            cigar.remove(0);
+    // Phase 4: Remove leading I and D. minimap2 removes one operation, which leaves the D of an I before a D.
+    while let Some(&c) = cigar.first() {
+        match c & 0xf {
+            1 => qshift += (c >> 4) as i32,
+            2 => tshift += (c >> 4) as i32,
+            _ => break,
         }
+        cigar.remove(0);
     }
 
     (qshift, tshift)
@@ -2188,6 +2184,26 @@ fn write_indel_ds(out: &mut String, len: usize, seq: &[u8], ll: usize, lr: usize
                 out.push(NT4_TO_LOWER[seq[k + i].min(4) as usize] as char);
             }
             out.push(']');
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fix_cigar;
+
+    /// A leading I and the D after it are both removed.
+    #[test]
+    fn leading_gaps() {
+        let (q, t) = ([0u8; 80], [0u8; 80]);
+        for (raw, want, shift) in [
+            (vec![2 << 4 | 1, 6 << 4 | 2, 65 << 4], vec![65 << 4], (2, 6)),
+            (vec![6 << 4 | 2, 65 << 4], vec![65 << 4], (0, 6)),
+            (vec![2 << 4 | 1, 65 << 4], vec![65 << 4], (2, 0)),
+        ] {
+            let mut c: Vec<u32> = raw;
+            assert_eq!(fix_cigar(&mut c, &q, &t, 0, 0), shift);
+            assert_eq!(c, want);
         }
     }
 }

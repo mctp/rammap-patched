@@ -1046,7 +1046,7 @@ fn try_align_inversion(
     let inv_rs = r1.ref_end + (t_off + tshift) as usize;
     let inv_re = r1.ref_end + t_off as usize + ez.max_score_target_pos as usize + 1;
 
-    // CIGAR processing below uses post-shift offsets (the leading op was stripped,
+    // CIGAR processing below uses post-shift offsets (the leading gaps were stripped,
     // so the remaining CIGAR aligns starting at q_off+qshift / t_off+tshift).
     q_off += qshift;
     t_off += tshift;
@@ -1066,13 +1066,9 @@ fn try_align_inversion(
     // Compute stats
     let log_gap = !opt.flags.intersects(AlignFlags::SHORT_READ | AlignFlags::SR_RNA);
     let dp_max = compute_alignment_score_max(&condensed, &mat, opt.scoring.gap_open, opt.scoring.gap_extend, &qseq[q_off as usize..], &tseq[t_off as usize..], log_gap);
-    // Add back the cost of the stripped leading gap
-    let stripped_gap_len = qshift + tshift; // exactly one of qshift/tshift is non-zero
-    let align_score = if stripped_gap_len > 0 {
-        ez.max + opt.scoring.gap_open + opt.scoring.gap_extend * stripped_gap_len
-    } else {
-        ez.max
-    };
+    // Add back the cost of the stripped leading gaps
+    let gap_cost = |l: i32| if l > 0 { opt.scoring.gap_open + opt.scoring.gap_extend * l } else { 0 };
+    let align_score = ez.max + gap_cost(qshift) + gap_cost(tshift);
 
     let cigar_str = fmt_cigar(&condensed, out.eqx);
     // fmt_cs/md/ds now accept nt4-encoded sequences directly
