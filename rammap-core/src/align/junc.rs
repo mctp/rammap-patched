@@ -236,6 +236,7 @@ fn bed_junc(intervals: &[Vec<BedInterval>], ctg: usize, st: i32, en: i32, s: &mu
     }
 
     for iv in &intv[left..] {
+        if iv.start >= en { break; }
         if st <= iv.start && en >= iv.end && iv.strand != 0 {
             let st_off = (iv.start - st) as usize;
             let en_off = (iv.end - 1 - st) as usize;
