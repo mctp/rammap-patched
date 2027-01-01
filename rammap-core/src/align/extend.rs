@@ -153,6 +153,60 @@ fn align_short_read_rna(
     true
 }
 
+/// Gap fill from the two ends of the target alone, for a gap that one intron explains.
+///
+/// As in `align_short_read_rna` the middle of the target is replaced by a few Ns. The result is kept only when it scores
+/// more than any alignment that the cut target cannot hold, so it is the one of the full DP without a z-drop:
+/// - one with two or more introns loses `gap_open2` for each, less the bonus of its annotated donors and acceptors
+///   (with `2 * junc_bonus <= gap_open2` more than two introns are never better than two);
+/// - one with one intron that reaches beyond the ends has deletions that cost more than a second intron;
+/// - one without an intron deletes more than `2 * gap_open2` bases.
+///
+/// Returns true if the result is kept (ez is filled), false to fall through to the full DP.
+fn align_one_intron(
+    q_sub: &[u8], t_sub: &[u8], mat: &[i8],
+    opt: &MapOptions, end_bonus: i32, dp_flag: i32, junc: Option<&[u8]>,
+    ez: &mut DpResult,
+) -> bool {
+    let MapOptions { scoring: sc, alignment, .. } = opt;
+    let (qlen, tlen) = (q_sub.len(), t_sub.len());
+
+    // The bound below holds without site scores (SPSC), when no penalty is a gain, and when an intron costs more than a
+    // deleted base and at least what two sites gain
+    if (dp_flag & SPLICE_SCORE) != 0 || sc.gap_open < 0 || sc.gap_extend < 1 || sc.gap_open2 <= sc.gap_open + sc.gap_extend
+        || !(0..=sc.gap_open2 / 2).contains(&sc.junc_bonus) || sc.noncanon_penalty < 0
+        || mat.iter().any(|&m| m as i32 > sc.match_score) { return false; }
+
+    // 4: the score of a splice site looks at 3 bases of the intron
+    let end = qlen + ((sc.gap_open2 - sc.gap_open) / sc.gap_extend) as usize + 4;
+    let ilen = (sc.gap_open2 * 2) as usize;
+    let tlen2 = end * 2 + ilen;
+    // Too short to save time
+    if tlen < tlen2 * 2 { return false; }
+
+    // The best score of an alignment with two introns
+    let sites = |bit: u8| junc.map_or(0, |j| j.iter().filter(|&&b| b & bit != 0).count().min(2)) as i32;
+    let (donor, acceptor) = if (dp_flag & SPLICE_FORWARD) != 0 { (1, 2) } else { (8, 4) };
+    let bound = qlen as i32 * sc.match_score - sc.gap_open2 * 2 + sc.junc_bonus * (sites(donor) + sites(acceptor));
+
+    let cut = |x: &[u8], fill: u8| {
+        let mut y = x[..end].to_vec();
+        y.resize(end + ilen, fill);
+        y.extend_from_slice(&x[tlen - end..]);
+        y
+    };
+    let junc2 = junc.map(|j| cut(j, 0));
+    dp::extend_splice(q_sub, &cut(t_sub, 4), 5, mat, sc.gap_open as i8, sc.gap_extend as i8, sc.gap_open2 as i8, sc.noncanon_penalty as i8,
+        alignment.zdrop, end_bonus, sc.junc_bonus as i8, sc.junc_pen as i8, dp_flag, junc2.as_deref(), ez);
+    let mut introns = ez.cigar.iter_mut().filter(|op| **op & 0xf == CIGAR_N_SKIP);
+    if ez.zdropped == 0 && ez.score > bound && let (Some(op), None) = (introns.next(), introns.next()) {
+        *op += ((tlen - tlen2) as u32) << 4;
+        return true;
+    }
+    *ez = DpResult::default();
+    false
+}
+
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "wasm32"))]
 /// Encode a single ASCII base to nt4.
 #[inline]
@@ -1845,7 +1899,8 @@ pub fn align_anchors(
                     // For is_sr_rna, try heuristic alignment first
                     let mut skip_full = false;
                     if is_sr_rna {
-                        skip_full = align_short_read_rna(q_sub, t_sub, &mat, opt, gap_end_bonus, splice_dp_flag | APPROX_MAX | generic_sc_flag, junc_gap.as_deref(), junc_bonus as i8, junc_pen as i8, &mut ez);
+                        skip_full = align_short_read_rna(q_sub, t_sub, &mat, opt, gap_end_bonus, splice_dp_flag | APPROX_MAX | generic_sc_flag, junc_gap.as_deref(), junc_bonus as i8, junc_pen as i8, &mut ez)
+                            || align_one_intron(q_sub, t_sub, &mat, opt, gap_end_bonus, splice_dp_flag | APPROX_MAX | generic_sc_flag, junc_gap.as_deref(), &mut ez);
                     }
                     // First pass: APPROX_MAX
                     if !skip_full {
@@ -2190,7 +2245,89 @@ fn write_indel_ds(out: &mut String, len: usize, seq: &[u8], ll: usize, lr: usize
 
 #[cfg(test)]
 mod tests {
-    use super::fix_cigar;
+    use super::*;
+    use crate::align::dp::CIGAR_DEL;
+
+    /// `align_one_intron` gives what the full DP gives, and nothing only when that is not above the bound: random gaps with
+    /// one or two introns, substitutions, Ns, insertions, deletions and annotated sites, and gaps that reach the edge of the
+    /// cut target: an exon of a few bases, and in the other one a deletion that costs about as much as an intron.
+    #[test]
+    fn one_intron_as_the_full_dp() {
+        let mut state = 7u64;
+        let mut below = |n: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as usize % n
+        };
+        let mut opt = MapOptions::default();
+        crate::api::apply_preset_str(&mut opt, &mut 0, &mut 0, &mut false, "splice:sr").unwrap();
+        let mat = build_scoring_matrix(opt.scoring.match_score, opt.scoring.mismatch_penalty);
+        // gaps with a result, of these with a deletion, and gaps in which two introns score more than one
+        let (mut kept, mut deleted, mut two) = (0, 0, 0);
+        for case in 0..4000 {
+            let forward = case % 2 == 0;
+            let tlen = 300 + below(3000);
+            let mut t: Vec<u8> = (0..tlen).map(|_| below(if case % 5 == 0 { 2 } else { 4 }) as u8).collect();
+            let mut junc = vec![0u8; tlen];
+            // exons of the query on the target: the first and the last one, and in some gaps one between them
+            let edge = case % 7 == 3;
+            let (mut first, mut last) = (4 + below(60), 4 + below(60));
+            if edge { if below(2) == 0 { first = below(5) } else { last = below(5) } }
+            if case % 50 == 2 { (first, last) = (1 + below(3), below(4)); }
+            let mut exons = vec![(0, first), (tlen - last, tlen)];
+            if case % 3 == 0 && !edge { let (s, l) = (first + 40 + below(40), 5 + below(30)); exons.insert(1, (s, s + l)); }
+            for w in 0..exons.len() - 1 {
+                let (s, e) = (exons[w].1, exons[w + 1].0);
+                let motif = if forward { [2, 3, 0, 2] } else { [1, 3, 0, 1] };
+                if edge || below(5) > 0 { t[s..s + 2].copy_from_slice(&motif[..2]); t[e - 2..e].copy_from_slice(&motif[2..]); }
+                if edge { (t[s + 2], t[e - 3]) = (0, 1); }
+                if below(2) == 0 { junc[s] |= if forward { 1 } else { 8 }; junc[e - 1] |= if forward { 2 } else { 4 }; }
+            }
+            for _ in 0..if edge { 0 } else { below(4) } { let i = below(tlen); junc[i] |= 1 << below(4); }
+            let mut q: Vec<u8> = exons.iter().flat_map(|&(s, e)| t[s..e].to_vec()).collect();
+            for _ in 0..if edge { 0 } else { below(5) } { let i = below(q.len()); q[i] = below(4) as u8; }
+            if !edge && below(20) == 0 { let i = below(q.len()); q[i] = 4; }
+            if below(20) == 0 { let i = below(tlen); t[i] = 4; }
+            match if edge { 1 } else { below(4) } {
+                0 => { let i = below(q.len()); for _ in 0..1 + below(5) { q.insert(i, below(4) as u8); } }
+                1 => { let (i, n) = (below(q.len()), if edge { 14 + below(5) } else { 1 + below(30) }); q.drain(i..(i + n).min(q.len() - 1).max(i)); }
+                _ => {}
+            }
+            opt.scoring.junc_bonus = [0, 9, 12][below(3)];
+            let junc = (case % 4 != 0).then_some(junc.as_slice());
+            let flag = APPROX_MAX | SPLICE_COMPLEX | SPLICE_FLANK | if forward { SPLICE_FORWARD } else { SPLICE_REVERSE };
+            let sc = &opt.scoring;
+            let mut full = DpResult::default();
+            dp::extend_splice(&q, &t, 5, &mat, sc.gap_open as i8, sc.gap_extend as i8, sc.gap_open2 as i8, sc.noncanon_penalty as i8,
+                opt.alignment.zdrop, -1, sc.junc_bonus as i8, sc.junc_pen as i8, flag, junc, &mut full);
+            let introns = full.cigar.iter().filter(|&&op| op & 0xf == CIGAR_N_SKIP).count();
+            let mut ez = DpResult::default();
+            if align_one_intron(&q, &t, &mat, &opt, -1, flag, junc, &mut ez) {
+                assert_eq!((&ez.cigar, ez.score, ez.zdropped), (&full.cigar, full.score, full.zdropped), "case {case}");
+                kept += 1;
+                deleted += ez.cigar.iter().any(|&op| op & 0xf == CIGAR_DEL) as usize;
+                // the same gap with scores for which the bound does not hold
+                let limits: [fn(&mut MapOptions); 6] = [
+                    |o| o.scoring.junc_bonus = 13, |o| o.scoring.junc_bonus = -1, |o| o.scoring.noncanon_penalty = -1,
+                    |o| (o.scoring.gap_open, o.scoring.gap_extend) = (-1, 3), |o| o.scoring.gap_extend = 0, |o| o.scoring.gap_open2 = -1,
+                ];
+                for limit in limits {
+                    let mut other = opt.clone();
+                    limit(&mut other);
+                    assert!(!align_one_intron(&q, &t, &mat, &other, -1, flag, junc, &mut ez));
+                }
+                let gain = build_scoring_matrix(sc.match_score, -sc.match_score - 1);
+                assert!(!align_one_intron(&q, &t, &gain, &opt, -1, flag, junc, &mut ez));
+                assert!(!align_one_intron(&q, &t, &mat, &opt, -1, flag | SPLICE_SCORE, junc, &mut ez));
+            } else {
+                // a target of 1,000 bases is long enough for each query here
+                let sites = |strand: [u8; 2]| strand.iter().map(|bit| junc.map_or(0, |j| j.iter().filter(|&b| b & bit != 0).count().min(2))).sum::<usize>() as i32;
+                let bound = q.len() as i32 * sc.match_score - 2 * sc.gap_open2 + sc.junc_bonus * sites(if forward { [1, 2] } else { [8, 4] });
+                assert!(ez.cigar.is_empty() && (full.score <= bound || tlen < 1000), "case {case}");
+                two += (introns > 1) as usize;
+            }
+        }
+        assert!(kept > 1000 && deleted > 100 && two > 500, "{kept} {deleted} {two}");
+    }
 
     /// A leading I and the D after it are both removed.
     #[test]
